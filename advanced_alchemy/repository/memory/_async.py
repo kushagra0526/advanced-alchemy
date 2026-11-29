@@ -23,6 +23,7 @@ from advanced_alchemy.exceptions import (
     ImproperConfigurationError,
     IntegrityError,
     MultipleResultsFoundError,
+    NotFoundError,
 )
 from advanced_alchemy.filters import StatementFilter
 from advanced_alchemy.repository._async import (
@@ -172,7 +173,7 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
         use_cache: bool = True,
         bind_group: Optional[str] = None,
     ) -> ModelT:
-        return self._find_or_raise_not_found(item_id)
+        return self._find_or_raise_not_found(item_id, id_attribute=id_attribute)
 
     async def get_or_none(
         self,
@@ -188,7 +189,10 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
         use_cache: bool = True,
         bind_group: Optional[str] = None,
     ) -> Optional[ModelT]:
-        return self.__collection__().get_or_none(self._get_store_key(item_id))
+        try:
+            return self._find_or_raise_not_found(item_id, id_attribute=id_attribute)
+        except NotFoundError:
+            return None
 
     async def get_one(
         self,
@@ -361,8 +365,13 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
         uniquify: Optional[bool] = None,
         bind_group: Optional[str] = None,
     ) -> ModelT:
-        pk_value = self.get_primary_key_value(data)
-        self._find_or_raise_not_found(pk_value)
+        if id_attribute is None:
+            self._find_or_raise_not_found(self.get_primary_key_value(data))
+        else:
+            attr_name = id_attribute.key if isinstance(id_attribute, InstrumentedAttribute) else id_attribute
+            existing = self._find_or_raise_not_found(getattr(data, attr_name), id_attribute=attr_name)
+            for pk_attr_name in self._pk_attr_names:
+                setattr(data, pk_attr_name, getattr(existing, pk_attr_name))
         return self.__collection__().update(data)
 
     async def update_many(
@@ -392,9 +401,8 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
         uniquify: Optional[bool] = None,
         bind_group: Optional[str] = None,
     ) -> ModelT:
-        store_key = self._get_store_key(item_id)
-        item = self._find_or_raise_not_found(item_id)
-        self.__collection__().remove(store_key)
+        item = self._find_or_raise_not_found(item_id, id_attribute=id_attribute)
+        self.__collection__().remove(self._get_store_key_from_instance(item))
         return item
 
     async def delete_many(
@@ -651,11 +659,14 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
     def _find_or_raise_not_found(
         self,
         id_: PrimaryKeyType,
+        *,
+        id_attribute: Optional[Union[str, InstrumentedAttribute[Any]]] = None,
     ) -> ModelT:
-        """Find an item by primary key or raise NotFoundError.
+        """Find an item by primary key, or by ``id_attribute`` if given, or raise NotFoundError.
 
         Args:
-            id_: Primary key value (scalar, tuple, or dict).
+            id_: Primary key value (scalar, tuple, or dict), or the value of ``id_attribute``.
+            id_attribute: Attribute to match instead of the primary key.
 
         Returns:
             The found model instance.
@@ -663,9 +674,14 @@ class SQLAlchemyAsyncMockRepository(ModelRepositoryMixin[ModelT], SQLAlchemyAsyn
         Raises:
             NotFoundError: If no instance found with the given primary key.
         """
-        store_key = self._get_store_key(id_)
-        item = self.__collection__().get_or_none(store_key)
-        return self.check_not_found(item)
+        if id_attribute is None:
+            return self.check_not_found(self.__collection__().get_or_none(self._get_store_key(id_)))
+        attr_name = id_attribute.key if isinstance(id_attribute, InstrumentedAttribute) else id_attribute
+        matches = [item for item in self._get_collection_items() if getattr(item, attr_name, MISSING) == id_]
+        if len(matches) > 1:
+            msg = "Multiple objects when one was expected"
+            raise MultipleResultsFoundError(msg)
+        return self.check_not_found(matches[0] if matches else None)
 
     def _find_many_by_ids(
         self,
